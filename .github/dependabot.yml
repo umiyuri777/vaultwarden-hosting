@@ -1,0 +1,17 @@
+version: 2
+updates:
+  # Vaultwarden のイメージ（vaultwarden/compose.yaml の image: のタグ）
+  - package-ecosystem: "docker-compose"
+    directory: "/vaultwarden"
+    schedule:
+      interval: "weekly"
+    commit-message:
+      prefix: "vaultwarden"
+
+  # Terraform の Google プロバイダ（.terraform.lock.hcl）
+  - package-ecosystem: "terraform"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "terraform"

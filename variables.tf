@@ -1,0 +1,40 @@
+variable "project_id" {
+  description = "GCP プロジェクト ID"
+  type        = string
+}
+
+variable "region" {
+  description = "リージョン（無料枠の対象は us-west1 / us-central1 / us-east1 のみ）"
+  type        = string
+  default     = "us-west1"
+}
+
+variable "zone" {
+  description = "ゾーン"
+  type        = string
+  default     = "us-west1-b"
+}
+
+variable "tailscale_auth_key" {
+  description = "Tailscale の認証キー（tskey-auth-...）。初回起動時に一度だけ使う"
+  type        = string
+  sensitive   = true
+}
+
+variable "tailscale_hostname" {
+  description = "tailnet 上のマシン名。https://<この名前>.<tailnet名>.ts.net でアクセスする"
+  type        = string
+  default     = "vaultwarden"
+}
+
+variable "signups_allowed" {
+  description = "新規アカウント登録を許可するか。最初の自分のアカウントを作ったら false にする"
+  type        = bool
+  default     = true
+}
+
+variable "backup_retention_days" {
+  description = "GCS に置いたバックアップを何日で自動削除するか"
+  type        = number
+  default     = 30
+}

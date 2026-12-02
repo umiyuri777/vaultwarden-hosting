@@ -1,0 +1,19 @@
+# VM の /opt/vaultwarden/compose.yaml として配置される（Terraform → メタデータ → 起動スクリプト）。
+# image のバージョンは Dependabot が更新 PR を出す。
+# DOMAIN と SIGNUPS_ALLOWED は起動スクリプトが vaultwarden.env に書き出す。
+services:
+  vaultwarden:
+    image: vaultwarden/server:1.37.5
+    container_name: vaultwarden
+    restart: unless-stopped
+    # ホストのネットワークをそのまま使う（サイトのアイコン取得などの外向き通信を IPv6 で出すため）
+    network_mode: host
+    env_file: vaultwarden.env
+    environment:
+      # 127.0.0.1 でだけ待ち受ける。外からは Tailscale Serve 経由でしか届かない
+      ROCKET_ADDRESS: "127.0.0.1"
+      ROCKET_PORT: "8080"
+    volumes:
+      - ./data:/data
+    logging:
+      driver: local # ログをローテーションしてディスクを食いつぶさないようにする

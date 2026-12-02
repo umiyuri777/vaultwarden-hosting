@@ -1,0 +1,9 @@
+# cp terraform.tfvars.example terraform.tfvars して値を入れる
+
+project_id = "your-project-id"
+
+# Tailscale 管理画面 → Settings → Keys → Generate auth key で作ったキー
+tailscale_auth_key = "tskey-auth-xxxxxxxxxxxx-xxxxxxxxxxxxxxxxxxxxxxxxxxxxxxxx"
+
+# 自分のアカウントを作ったら false にして terraform apply → 起動スクリプトを再実行
+signups_allowed = true

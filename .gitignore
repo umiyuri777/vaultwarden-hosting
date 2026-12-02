@@ -1,0 +1,10 @@
+# Terraform
+.terraform/
+*.tfstate
+*.tfstate.*
+crash.log
+*.tfplan
+
+# 認証キーなどの秘密情報が入る
+terraform.tfvars
+*.auto.tfvars

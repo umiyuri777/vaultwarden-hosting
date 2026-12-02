@@ -1,0 +1,207 @@
+#!/bin/bash
+# Vaultwarden + Tailscale のセットアップ。
+# VM が起動するたびに実行される（何度実行しても同じ状態になるように書いてある）。
+# ログ: sudo journalctl -u google-startup-scripts.service
+# 手動で再実行: sudo google_metadata_script_runner startup
+#
+# ※ Terraform の templatefile で展開されるので、bash の変数は $${...} ではなく $VAR の形で書いている
+set -euo pipefail
+
+TS_HOSTNAME="${tailscale_hostname}"
+SIGNUPS_ALLOWED="${signups_allowed}"
+VW_DIR=/opt/vaultwarden
+METADATA=http://metadata.google.internal/computeMetadata/v1
+
+export DEBIAN_FRONTEND=noninteractive
+log() { echo "[vaultwarden-setup] $*"; }
+
+. /etc/os-release # VERSION_CODENAME (trixie など)
+
+# ---------------------------------------------------------------------------
+# swap（e2-micro はメモリ 1 GB しかないので 1 GB 足す）
+# ---------------------------------------------------------------------------
+if [ ! -f /swapfile ]; then
+  log "swap を作成"
+  fallocate -l 1G /swapfile
+  chmod 600 /swapfile
+  mkswap /swapfile
+  echo '/swapfile none swap sw 0 0' >> /etc/fstab
+fi
+swapon --show=NAME --noheadings | grep -qx /swapfile || swapon /swapfile
+
+# ---------------------------------------------------------------------------
+# パッケージ（Docker / Tailscale）
+#   外部 IPv4 がないので、すべて IPv6 で取りに行く（どのホストも IPv6 対応済み）
+# ---------------------------------------------------------------------------
+if ! command -v docker >/dev/null 2>&1; then
+  log "Docker をインストール"
+  apt-get update
+  apt-get install -y ca-certificates curl jq sqlite3 unattended-upgrades
+  install -m 0755 -d /etc/apt/keyrings
+  curl -fsSL https://download.docker.com/linux/debian/gpg -o /etc/apt/keyrings/docker.asc
+  chmod a+r /etc/apt/keyrings/docker.asc
+  echo "deb [arch=$(dpkg --print-architecture) signed-by=/etc/apt/keyrings/docker.asc] https://download.docker.com/linux/debian $VERSION_CODENAME stable" \
+    > /etc/apt/sources.list.d/docker.list
+  apt-get update
+  apt-get install -y docker-ce docker-ce-cli containerd.io docker-compose-plugin
+fi
+
+# Debian のセキュリティ更新を自動で当てる
+cat > /etc/apt/apt.conf.d/20auto-upgrades <<'EOF'
+APT::Periodic::Update-Package-Lists "1";
+APT::Periodic::Unattended-Upgrade "1";
+EOF
+
+if ! command -v tailscale >/dev/null 2>&1; then
+  log "Tailscale をインストール"
+  curl -fsSL "https://pkgs.tailscale.com/stable/debian/$VERSION_CODENAME.noarmor.gpg" \
+    -o /usr/share/keyrings/tailscale-archive-keyring.gpg
+  curl -fsSL "https://pkgs.tailscale.com/stable/debian/$VERSION_CODENAME.tailscale-keyring.list" \
+    -o /etc/apt/sources.list.d/tailscale.list
+  apt-get update
+  apt-get install -y tailscale
+fi
+systemctl enable --now tailscaled
+
+# ---------------------------------------------------------------------------
+# Tailscale にログイン
+# ---------------------------------------------------------------------------
+ts_state() { tailscale status --json 2>/dev/null | jq -r '.BackendState // empty'; }
+
+# tailscaled の起動直後は状態が定まらないので少し待つ
+for _ in $(seq 1 30); do
+  case "$(ts_state)" in Running | NeedsLogin | NeedsMachineAuth | Stopped) break ;; esac
+  sleep 1
+done
+
+case "$(ts_state)" in
+  Running) ;;
+  NeedsLogin)
+    AUTHKEY=$(curl -fsS -H "Metadata-Flavor: Google" "$METADATA/instance/attributes/tailscale-authkey" || true)
+    if [ -z "$AUTHKEY" ]; then
+      log "ERROR: メタデータ tailscale-authkey が空です"
+      exit 1
+    fi
+    log "Tailscale にログイン"
+    timeout 120 tailscale up --auth-key="$AUTHKEY" --hostname="$TS_HOSTNAME"
+    ;;
+  *)
+    timeout 120 tailscale up --hostname="$TS_HOSTNAME"
+    ;;
+esac
+
+if [ "$(ts_state)" != "Running" ]; then
+  log "ERROR: Tailscale に接続できていません（状態: $(ts_state)）。認証キーが期限切れ・使用済みでないか、管理画面でデバイスの承認待ちになっていないか確認してください"
+  exit 1
+fi
+
+# Tailscale 本体は自動更新にしておく
+tailscale set --auto-update=true || true
+
+TS_FQDN=$(tailscale status --json | jq -r '.Self.DNSName // empty' | sed 's/\.$//')
+if [ -z "$TS_FQDN" ]; then
+  log "ERROR: tailnet 上のホスト名が取得できません"
+  exit 1
+fi
+log "アクセス先: https://$TS_FQDN"
+
+# ---------------------------------------------------------------------------
+# Vaultwarden
+# ---------------------------------------------------------------------------
+mkdir -p "$VW_DIR/data"
+
+# compose.yaml はリポジトリの vaultwarden/compose.yaml。Terraform がメタデータに載せている
+# （毎回上書きするので、VM 上で直接編集しても次の起動で戻る）
+curl -fsS -H "Metadata-Flavor: Google" "$METADATA/instance/attributes/vaultwarden-compose" \
+  -o "$VW_DIR/compose.yaml"
+
+# 実行時にしか決まらない値・Terraform 変数から来る値はこちらに書く
+cat > "$VW_DIR/vaultwarden.env" <<EOF
+DOMAIN=https://$TS_FQDN
+SIGNUPS_ALLOWED=$SIGNUPS_ALLOWED
+EOF
+
+log "Vaultwarden を起動（イメージ: $(grep -m1 'image:' "$VW_DIR/compose.yaml" | awk '{print $2}')）"
+# イメージのタグが変わっていれば、ここで新しいイメージを pull してコンテナを作り直す
+docker compose -f "$VW_DIR/compose.yaml" up -d --remove-orphans
+docker image prune -af >/dev/null # 使われなくなった古いイメージを消してディスクを空ける
+
+# ---------------------------------------------------------------------------
+# バックアップ（毎日 GCS へ）
+# ---------------------------------------------------------------------------
+cat > /usr/local/bin/vaultwarden-backup <<'EOF'
+#!/bin/bash
+# Vaultwarden のデータを tar.gz に固めて GCS にアップロードする
+set -euo pipefail
+
+BUCKET="${backup_bucket}"
+DATA=/opt/vaultwarden/data
+METADATA=http://metadata.google.internal/computeMetadata/v1
+
+if [ ! -f "$DATA/db.sqlite3" ]; then
+  echo "db.sqlite3 がまだないのでスキップ"
+  exit 0
+fi
+
+WORK=$(mktemp -d)
+trap 'rm -rf "$WORK"' EXIT
+NAME="vaultwarden-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
+
+mkdir "$WORK/data"
+# DB は稼働中でも壊れないよう sqlite3 の .backup でコピーする
+sqlite3 "$DATA/db.sqlite3" ".backup '$WORK/data/db.sqlite3'"
+# DB 以外（添付ファイル・Send・鍵・config.json など）。キャッシュ類は除く
+tar -C "$DATA" --exclude='db.sqlite3*' --exclude='icon_cache' --exclude='tmp' -cf - . | tar -C "$WORK/data" -xf -
+tar -C "$WORK" -czf "$WORK/$NAME" data
+
+# VM のサービスアカウントのトークンで、GCS の JSON API に直接アップロードする（作成権限だけで済む）
+TOKEN=$(curl -fsS -H "Metadata-Flavor: Google" "$METADATA/instance/service-accounts/default/token" | jq -r .access_token)
+curl -fsS -X POST \
+  -H "Authorization: Bearer $TOKEN" \
+  -H "Content-Type: application/gzip" \
+  --data-binary "@$WORK/$NAME" \
+  "https://storage.googleapis.com/upload/storage/v1/b/$BUCKET/o?uploadType=media&name=$NAME" > /dev/null
+
+echo "gs://$BUCKET/$NAME にアップロードしました"
+EOF
+chmod 755 /usr/local/bin/vaultwarden-backup
+
+cat > /etc/systemd/system/vaultwarden-backup.service <<'EOF'
+[Unit]
+Description=Back up Vaultwarden data to Cloud Storage
+After=docker.service network-online.target
+Wants=network-online.target
+
+[Service]
+Type=oneshot
+ExecStart=/usr/local/bin/vaultwarden-backup
+EOF
+
+cat > /etc/systemd/system/vaultwarden-backup.timer <<'EOF'
+[Unit]
+Description=Daily Vaultwarden backup
+
+[Timer]
+# VM の時刻は UTC。18:00 UTC = 日本時間 3:00
+OnCalendar=*-*-* 18:00:00
+RandomizedDelaySec=15min
+Persistent=true
+
+[Install]
+WantedBy=timers.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now vaultwarden-backup.timer
+
+# ---------------------------------------------------------------------------
+# Tailscale Serve で HTTPS 公開（tailnet 内だけ）
+#   https://<ホスト名>.<tailnet名>.ts.net → 127.0.0.1:8080
+#   証明書は Tailscale が自動で発行・更新する
+# ---------------------------------------------------------------------------
+if ! timeout 60 tailscale serve --bg http://127.0.0.1:8080; then
+  log "ERROR: tailscale serve に失敗しました。Tailscale 管理画面の DNS ページで MagicDNS と HTTPS Certificates を有効にしてから再実行してください"
+  exit 1
+fi
+
+log "完了: https://$TS_FQDN"
