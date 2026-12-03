@@ -195,6 +195,70 @@ systemctl daemon-reload
 systemctl enable --now vaultwarden-backup.timer
 
 # ---------------------------------------------------------------------------
+# メタデータの変更を見張って、変わったらこの起動スクリプトを再実行する
+#   terraform apply（手元でも GitHub Actions でも）で compose.yaml などが変わると、
+#   数秒後に自動で反映される（SSH して再実行する必要がない）
+# ---------------------------------------------------------------------------
+WATCH_BIN=/usr/local/bin/vaultwarden-metadata-watch
+WATCH_OLD=$(cat "$WATCH_BIN" 2>/dev/null || true)
+cat > "$WATCH_BIN" <<'EOF'
+#!/bin/bash
+# インスタンスのメタデータ（属性）が変わるまで待ち、変わったら起動スクリプトを再実行する
+set -uo pipefail
+URL="http://metadata.google.internal/computeMetadata/v1/instance/attributes/?recursive=true"
+
+# メタデータサーバーの ETag（中身が変わると変わる）を取る
+get_etag() {
+  curl -fsS -o /dev/null -D - -H "Metadata-Flavor: Google" "$1" 2>/dev/null |
+    tr -d '\r' | awk 'tolower($1) == "etag:" { print $2 }'
+}
+
+etag=""
+until [ -n "$etag" ]; do
+  etag=$(get_etag "$URL") || true
+  [ -n "$etag" ] || sleep 5
+done
+echo "メタデータの監視を開始（ETag: $etag）"
+
+while true; do
+  # 変化があるまで最大 1 時間待つ（変化がなければ同じ ETag が返ってくる）
+  new=$(get_etag "$URL&wait_for_change=true&timeout_sec=3600&last_etag=$etag") || true
+  if [ -z "$new" ]; then
+    sleep 10
+    continue
+  fi
+  if [ "$new" != "$etag" ]; then
+    etag=$new
+    echo "メタデータが変わったので起動スクリプトを再実行します"
+    systemctl restart google-startup-scripts.service || google_metadata_script_runner startup || true
+  fi
+done
+EOF
+chmod 755 "$WATCH_BIN"
+
+cat > /etc/systemd/system/vaultwarden-metadata-watch.service <<'EOF'
+[Unit]
+Description=Re-run startup script when instance metadata changes
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+ExecStart=/usr/local/bin/vaultwarden-metadata-watch
+Restart=always
+RestartSec=10
+
+[Install]
+WantedBy=multi-user.target
+EOF
+
+systemctl daemon-reload
+systemctl enable --now vaultwarden-metadata-watch.service
+# 監視スクリプト自体が更新されたときだけ再起動する
+if [ "$WATCH_OLD" != "$(cat "$WATCH_BIN")" ]; then
+  systemctl restart vaultwarden-metadata-watch.service
+fi
+
+# ---------------------------------------------------------------------------
 # Tailscale Serve で HTTPS 公開（tailnet 内だけ）
 #   https://<ホスト名>.<tailnet名>.ts.net → 127.0.0.1:8080
 #   証明書は Tailscale が自動で発行・更新する

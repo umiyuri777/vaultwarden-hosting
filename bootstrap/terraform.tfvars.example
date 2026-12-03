@@ -1,0 +1,7 @@
+# cp terraform.tfvars.example terraform.tfvars して値を入れる
+
+project_id = "your-project-id"
+
+# gh api repos/<owner>/<repo> --jq '.id, .owner.id' で確認できる
+github_repository_id = "123456789"
+github_owner_id      = "12345678"

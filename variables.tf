@@ -16,8 +16,13 @@ variable "zone" {
 }
 
 variable "tailscale_auth_key" {
-  description = "Tailscale の認証キー（tskey-auth-...）。初回起動時に一度だけ使う"
+  description = <<-EOT
+    Tailscale の認証キー（tskey-auth-...）。VM を新しく作るときに一度だけ使う。
+    作成後の変更は無視するので、GitHub Actions からの apply では空のままでよい。
+    VM を作り直すときは、手元から新しいキーを渡して apply すること。
+  EOT
   type        = string
+  default     = ""
   sensitive   = true
 }
 

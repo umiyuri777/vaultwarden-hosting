@@ -5,6 +5,9 @@
 crash.log
 *.tfplan
 
+# google-github-actions/auth が作る認証情報ファイル
+gha-creds-*.json
+
 # 認証キーなどの秘密情報が入る
 terraform.tfvars
 *.auto.tfvars

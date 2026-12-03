@@ -1,6 +1,6 @@
 version: 2
 updates:
-  # Vaultwarden のイメージ（vaultwarden/compose.yaml の image: のタグ）
+  # Vaultwarden のイメージ（vaultwarden/compose.yaml の image: のタグとダイジェスト）
   - package-ecosystem: "docker-compose"
     directory: "/vaultwarden"
     schedule:
@@ -10,8 +10,18 @@ updates:
 
   # Terraform の Google プロバイダ（.terraform.lock.hcl）
   - package-ecosystem: "terraform"
-    directory: "/"
+    directories:
+      - "/"
+      - "/bootstrap"
     schedule:
       interval: "monthly"
     commit-message:
       prefix: "terraform"
+
+  # GitHub Actions（ワークフローの uses: のコミット SHA とコメントのバージョン）
+  - package-ecosystem: "github-actions"
+    directory: "/"
+    schedule:
+      interval: "monthly"
+    commit-message:
+      prefix: "actions"
