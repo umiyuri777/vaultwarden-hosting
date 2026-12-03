@@ -1,9 +1,10 @@
 # VM の /opt/vaultwarden/compose.yaml として配置される（Terraform → メタデータ → 起動スクリプト）。
-# image のバージョンは Dependabot が更新 PR を出す。
+# image はタグ + ダイジェストで固定している。Dependabot が両方まとめて更新 PR を出す。
+# （ダイジェストがあると、タグが付け替えられても指定した中身以外は pull されない）
 # DOMAIN と SIGNUPS_ALLOWED は起動スクリプトが vaultwarden.env に書き出す。
 services:
   vaultwarden:
-    image: vaultwarden/server:1.37.5
+    image: vaultwarden/server:1.37.5@sha256:4fe17f415f90087377d37c755e0ea3cf189dcc6794e49cdd2a9adbb4937d9e1f
     container_name: vaultwarden
     restart: unless-stopped
     # ホストのネットワークをそのまま使う（サイトのアイコン取得などの外向き通信を IPv6 で出すため）
