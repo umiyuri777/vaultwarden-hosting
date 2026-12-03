@@ -10,6 +10,7 @@ resource "google_project_service" "apis" {
     "iamcredentials.googleapis.com", # サービスアカウントの借用
     "sts.googleapis.com",            # OIDC トークンの交換
     "storage.googleapis.com",
+    "cloudresourcemanager.googleapis.com", # google_project_service がプロジェクトを読むのに使う
   ])
 
   service            = each.value
