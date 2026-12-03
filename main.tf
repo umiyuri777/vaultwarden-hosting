@@ -179,8 +179,12 @@ resource "google_compute_instance" "vaultwarden" {
   }
 
   lifecycle {
-    # Debian の新しいイメージが出るたびに VM（＝データの入ったディスク）が作り直されるのを防ぐ
-    ignore_changes = [boot_disk[0].initialize_params[0].image]
+    ignore_changes = [
+      # Debian の新しいイメージが出るたびに VM（＝データの入ったディスク）が作り直されるのを防ぐ
+      boot_disk[0].initialize_params[0].image,
+      # 認証キーは最初の起動で一度使うだけ。GitHub Actions（キーなし）から apply しても消さない
+      metadata["tailscale-authkey"],
+    ]
   }
 
   depends_on = [google_storage_bucket_iam_member.vm_backup_writer]
