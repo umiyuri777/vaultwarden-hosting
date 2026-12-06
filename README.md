@@ -1,14 +1,16 @@
 # Vaultwarden on GCE（Tailscale 経由・無料枠構成）
 
 GCE の e2-micro 1 台で Vaultwarden を動かし、Tailscale の tailnet 内からだけ HTTPS でアクセスする構成です。
-データは毎日 GCS にバックアップします。
+データは毎日 GCS にバックアップし（最新 3 世代を保持）、2 日以上途絶えたら Discord に通知します。
 main にマージすると GitHub Actions が `terraform apply` し、VM はメタデータの変更を検知して自動で反映します。
 
 ```
 自分の端末 ──(Tailscale)──▶ VM: tailscale serve (HTTPS :443) ──▶ Vaultwarden (127.0.0.1:8080)
                                                                      │ 毎日 3:00 JST
                                                                      ▼
-                                                              GCS バケット（30日保持）
+                                                              GCS バケット（最新 3 世代）
+                                                                     ▲ 毎日 9:00 JST に鮮度を確認
+GitHub Actions: backup-check ────────────────────────────────────────┘ 48 時間更新なし → Discord
 
 PR をマージ ──▶ GitHub Actions: terraform apply ──▶ VM のメタデータ更新 ──▶ VM が検知して起動スクリプトを再実行
                  （Workload Identity 連携で GCP にログイン、tfstate は GCS）
@@ -28,7 +30,7 @@ PR をマージ ──▶ GitHub Actions: terraform apply ──▶ VM のメタ
 | 外部 IPv4 | **付けない** | 付けると約 $3.6/月（無料枠は月 1 時間だけ） |
 | 外部 IPv6 | 付ける | 無料 |
 | 外向き通信 | Tailscale の通信など | 月 1 GB まで無料 |
-| GCS | us-west1 / Standard / 30 日で自動削除 | 5 GB-月まで無料、同じリージョンの VM との転送は無料 |
+| GCS | us-west1 / Standard / 最新 3 世代 + ソフト削除 7 日 | 5 GB-月まで無料、同じリージョンの VM との転送は無料 |
 
 注意点:
 - 無料枠は**請求先アカウント単位**です。同じ請求先アカウントの別プロジェクトで e2-micro や US リージョンの GCS を使うと、無料枠を分け合うことになります。
@@ -120,6 +122,7 @@ gcloud compute ssh vaultwarden --zone us-west1-b --project "$PROJECT_ID" --tunne
 |---|---|---|
 | main 向けの PR（Dependabot の PR も含む） | `terraform fmt -check` と `validate` | なし |
 | main への push（PR のマージ）・手動実行 | `terraform apply -auto-approve` | Workload Identity 連携 |
+| 毎日 9:00 JST・手動実行（[backup-check.yml](.github/workflows/backup-check.yml)） | バックアップが 48 時間以上更新されていなければ Discord に通知 | Workload Identity 連携 |
 
 GCP にログインできるのは、**このリポジトリの main ブランチで動いたワークフローだけ**です（bootstrap の `attribute_condition`）。フォークからの PR では認証できません。
 
@@ -135,6 +138,18 @@ gh variable set GCP_WORKLOAD_IDENTITY_PROVIDER --body "$(terraform -chdir=bootst
 
 ```bash
 gh variable set GCP_SERVICE_ACCOUNT --body "$(terraform -chdir=bootstrap output -raw service_account)"
+```
+
+バックアップ監視の通知先として、Discord の Webhook URL をリポジトリの **Secret** に入れます。Webhook は Discord のチャンネル設定 → 連携サービス → ウェブフック → 新しいウェブフック で作り、「ウェブフック URL をコピー」します（URL を知っていれば誰でも投稿できるので Secret にします）。
+
+```bash
+gh secret set DISCORD_WEBHOOK_URL
+```
+
+設定できたら、テスト通知を送って届くか確かめます。
+
+```bash
+gh workflow run backup-check.yml -f test_notification=true
 ```
 
 Tailscale の認証キーは Actions には渡しません。VM を作るときに一度使うだけなので、作成後の変更は Terraform 側で無視しています。VM を作り直すときだけ、手元から新しいキーを渡して apply してください。
@@ -178,34 +193,50 @@ gcloud compute ssh vaultwarden --zone us-west1-b --project "$PROJECT_ID" --tunne
 Debian のセキュリティ更新と Tailscale は、VM 上で自動更新されます。
 
 ### バックアップ
-- 毎日 3:00（日本時間）に `gs://<プロジェクトID>-backup/vaultwarden-YYYYMMDDTHHMMSSZ.tar.gz` へアップロードされ、30 日で自動削除されます。
-- VM の権限は「作成のみ」なので、VM からは既存のバックアップを消したり上書きしたりできません。
+- 毎日 3:00（日本時間）に `gs://<プロジェクトID>-backup/vaultwarden.tar.gz` へ上書きでアップロードします。バケットの世代管理（Object Versioning）で**最新を含めて 3 世代**が残り、それより古い世代は新しい版が上がったときに消えます（世代数は `backup_versions` で変えられます）。
+- 日数では消さないので、VM が壊れてバックアップが止まっても、残っている 3 世代はそのまま残ります。
+- VM は上書きのために削除権限も持っています。乗っ取られて世代を消されたり、押し出されたりしても、**ソフト削除で 7 日間は復元できます**（ソフト削除中のものは誰も早期に完全削除できません）。
+- アカウントが 1 つもない DB（VM を作り直した直後など）はアップロードしません。空のバックアップで 3 世代が押し出されるのを防ぐためです。
 - 手動で今すぐ取る（VM 上で）:
 
   ```bash
   sudo systemctl start vaultwarden-backup.service && sudo journalctl -u vaultwarden-backup.service -n 5 --no-pager
   ```
-- 一覧（手元の PC で）:
+- 世代の一覧（手元の PC で）:
 
   ```bash
-  gcloud storage ls gs://$PROJECT_ID-backup/
+  gcloud storage ls -a -l gs://$PROJECT_ID-backup/vaultwarden.tar.gz
+  ```
+- ソフト削除された世代の一覧と復元:
+
+  ```bash
+  gcloud storage ls --soft-deleted -a -l gs://$PROJECT_ID-backup/vaultwarden.tar.gz
   ```
 
+  ```bash
+  gcloud storage restore "gs://$PROJECT_ID-backup/vaultwarden.tar.gz#<世代番号>"
+  ```
+
+### バックアップの監視
+[backup-check.yml](.github/workflows/backup-check.yml) が毎日 9:00（日本時間）に最新世代のアップロード時刻を確認し、**48 時間以上更新されていなければ** Discord に通知します。オブジェクトが見つからないとき、監視ジョブ自体が失敗したとき（GCP にログインできない など）も通知します。VM の外から見ているので、VM や GCE ごと止まっても気づけます。
+
+注意: **public リポジトリでは、60 日間リポジトリに動きがないと GitHub がスケジュール実行を自動で止めます。** Dependabot の PR をときどきマージしていれば止まりませんが、止まった場合は Actions タブから backup-check を有効に戻してください。
+
 ### リストア
-手元の PC でバックアップを取ってきて VM に送ります。
+手元の PC でバックアップを取ってきて VM に送ります。最新でよければ世代番号（`#...`）は付けなくて構いません。古い世代を使うときは、上の一覧で世代番号を確認して付けます。
 
 ```bash
-gcloud storage cp gs://$PROJECT_ID-backup/vaultwarden-XXXX.tar.gz .
+gcloud storage cp "gs://$PROJECT_ID-backup/vaultwarden.tar.gz#<世代番号>" vaultwarden.tar.gz
 ```
 
 ```bash
-gcloud compute scp vaultwarden-XXXX.tar.gz vaultwarden:~ --zone us-west1-b --project "$PROJECT_ID" --tunnel-through-iap
+gcloud compute scp vaultwarden.tar.gz vaultwarden:~ --zone us-west1-b --project "$PROJECT_ID" --tunnel-through-iap
 ```
 
 VM 上で、今のデータを退避してから展開します（アーカイブの中身は `data/` ディレクトリです）。
 
 ```bash
-cd /opt/vaultwarden && sudo docker compose down && sudo mv data data.old && sudo tar -xzf ~/vaultwarden-XXXX.tar.gz -C /opt/vaultwarden && sudo docker compose up -d
+cd /opt/vaultwarden && sudo docker compose down && sudo mv data data.old && sudo tar -xzf ~/vaultwarden.tar.gz -C /opt/vaultwarden && sudo docker compose up -d
 ```
 
 ## 補足

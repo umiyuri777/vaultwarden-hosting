@@ -38,8 +38,13 @@ variable "signups_allowed" {
   default     = true
 }
 
-variable "backup_retention_days" {
-  description = "GCS に置いたバックアップを何日で自動削除するか"
+variable "backup_versions" {
+  description = "GCS に残すバックアップの世代数（最新を含む）。これより古い世代は新しい版が上がったときに消える"
   type        = number
-  default     = 30
+  default     = 3
+
+  validation {
+    condition     = var.backup_versions >= 1
+    error_message = "backup_versions は 1 以上にしてください。"
+  }
 }

@@ -131,10 +131,12 @@ docker image prune -af >/dev/null # 使われなくなった古いイメージ�
 # ---------------------------------------------------------------------------
 cat > /usr/local/bin/vaultwarden-backup <<'EOF'
 #!/bin/bash
-# Vaultwarden のデータを tar.gz に固めて GCS にアップロードする
+# Vaultwarden のデータを tar.gz に固めて GCS にアップロードする。
+# 毎回同じ名前に上書きする。過去の版はバケットの世代管理で残り、古いものから消える。
 set -euo pipefail
 
 BUCKET="${backup_bucket}"
+OBJECT=vaultwarden.tar.gz
 DATA=/opt/vaultwarden/data
 METADATA=http://metadata.google.internal/computeMetadata/v1
 
@@ -145,24 +147,32 @@ fi
 
 WORK=$(mktemp -d)
 trap 'rm -rf "$WORK"' EXIT
-NAME="vaultwarden-$(date -u +%Y%m%dT%H%M%SZ).tar.gz"
 
 mkdir "$WORK/data"
 # DB は稼働中でも壊れないよう sqlite3 の .backup でコピーする
 sqlite3 "$DATA/db.sqlite3" ".backup '$WORK/data/db.sqlite3'"
+
+# VM を作り直した直後の空の DB を上げると、残しておいた世代が押し出されてしまうのでやめておく
+# （その間は更新が止まるので、GitHub Actions の監視が Discord に通知する）
+USERS=$(sqlite3 "$WORK/data/db.sqlite3" 'SELECT COUNT(*) FROM users;')
+if [ "$USERS" = "0" ]; then
+  echo "アカウントが 1 つもない（空の DB）ので、既存の世代を守るためにスキップ"
+  exit 0
+fi
+
 # DB 以外（添付ファイル・Send・鍵・config.json など）。キャッシュ類は除く
 tar -C "$DATA" --exclude='db.sqlite3*' --exclude='icon_cache' --exclude='tmp' -cf - . | tar -C "$WORK/data" -xf -
-tar -C "$WORK" -czf "$WORK/$NAME" data
+tar -C "$WORK" -czf "$WORK/$OBJECT" data
 
-# VM のサービスアカウントのトークンで、GCS の JSON API に直接アップロードする（作成権限だけで済む）
+# VM のサービスアカウントのトークンで、GCS の JSON API に直接アップロードする
 TOKEN=$(curl -fsS -H "Metadata-Flavor: Google" "$METADATA/instance/service-accounts/default/token" | jq -r .access_token)
-curl -fsS -X POST \
+GENERATION=$(curl -fsS -X POST \
   -H "Authorization: Bearer $TOKEN" \
   -H "Content-Type: application/gzip" \
-  --data-binary "@$WORK/$NAME" \
-  "https://storage.googleapis.com/upload/storage/v1/b/$BUCKET/o?uploadType=media&name=$NAME" > /dev/null
+  --data-binary "@$WORK/$OBJECT" \
+  "https://storage.googleapis.com/upload/storage/v1/b/$BUCKET/o?uploadType=media&name=$OBJECT" | jq -r .generation)
 
-echo "gs://$BUCKET/$NAME にアップロードしました"
+echo "gs://$BUCKET/$OBJECT にアップロードしました（世代: $GENERATION）"
 EOF
 chmod 755 /usr/local/bin/vaultwarden-backup
 
