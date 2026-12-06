@@ -1,0 +1,91 @@
+name: backup-check
+
+# GCS のバックアップ（vaultwarden.tar.gz）が一定時間更新されていなければ Discord に通知する。
+# VM の外（GitHub）から見張るので、VM や GCE ごと止まっても気づける。
+# VM のバックアップは毎日 18:00 UTC（3:00 JST）ごろ。
+
+on:
+  schedule:
+    - cron: "0 0 * * *" # 毎日 0:00 UTC（9:00 JST）
+  workflow_dispatch:
+    inputs:
+      test_notification:
+        description: "バックアップの状態にかかわらず Discord にテスト通知を送る"
+        type: boolean
+        default: false
+
+permissions:
+  contents: read
+
+env:
+  BUCKET: ${{ vars.GCP_PROJECT_ID }}-backup
+  OBJECT: vaultwarden.tar.gz
+  MAX_AGE_HOURS: "48"
+
+jobs:
+  check:
+    name: check backup freshness
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: read
+      id-token: write # Workload Identity 連携で GCP にログインするため
+    steps:
+      - id: auth
+        uses: google-github-actions/auth@7c6bc770dae815cd3e89ee6cdf493a5fab2cc093 # v3.0.0
+        with:
+          workload_identity_provider: ${{ vars.GCP_WORKLOAD_IDENTITY_PROVIDER }}
+          service_account: ${{ vars.GCP_SERVICE_ACCOUNT }}
+          token_format: access_token
+          create_credentials_file: false
+
+      - id: check
+        name: check
+        env:
+          TOKEN: ${{ steps.auth.outputs.access_token }}
+          TEST_NOTIFICATION: ${{ inputs.test_notification || false }}
+        run: |
+          set -euo pipefail
+
+          # 失敗したときに Discord に送る文面を残して終了する
+          fail() {
+            echo "::error::$1"
+            echo "message=$1" >> "$GITHUB_OUTPUT"
+            exit 1
+          }
+
+          if [ "$TEST_NOTIFICATION" = "true" ]; then
+            fail "🧪 テスト通知です（backup-check を手動実行しました）"
+          fi
+
+          status=$(curl -sS -o meta.json -w '%{http_code}' \
+            -H "Authorization: Bearer $TOKEN" \
+            "https://storage.googleapis.com/storage/v1/b/$BUCKET/o/$OBJECT")
+          if [ "$status" = "404" ]; then
+            fail "⚠️ gs://$BUCKET/$OBJECT が見つかりません"
+          elif [ "$status" != "200" ]; then
+            fail "⚠️ バックアップの情報を取得できませんでした（HTTP $status）"
+          fi
+
+          # 最新の世代がアップロードされた時刻
+          created=$(jq -r .timeCreated meta.json)
+          age_hours=$(( ( $(date -u +%s) - $(date -u -d "$created" +%s) ) / 3600 ))
+          echo "最新のバックアップ: $created（$age_hours 時間前、世代 $(jq -r .generation meta.json)、$(jq -r .size meta.json) バイト）"
+
+          if [ "$age_hours" -ge "$MAX_AGE_HOURS" ]; then
+            fail "⚠️ Vaultwarden のバックアップが $age_hours 時間更新されていません（最終: $created）。VM の状態を確認してください"
+          fi
+
+      - name: notify Discord
+        if: failure()
+        env:
+          DISCORD_WEBHOOK_URL: ${{ secrets.DISCORD_WEBHOOK_URL }}
+          MESSAGE: ${{ steps.check.outputs.message || '⚠️ バックアップ監視ジョブ自体が失敗しました（GCP にログインできない など）' }}
+          RUN_URL: ${{ github.server_url }}/${{ github.repository }}/actions/runs/${{ github.run_id }}
+        run: |
+          set -euo pipefail
+          if [ -z "$DISCORD_WEBHOOK_URL" ]; then
+            echo "::error::シークレット DISCORD_WEBHOOK_URL が設定されていません"
+            exit 1
+          fi
+          jq -n --arg content "$MESSAGE"$'\n'"$RUN_URL" '{content: $content}' |
+            curl -fsS -H "Content-Type: application/json" -d @- "$DISCORD_WEBHOOK_URL"
