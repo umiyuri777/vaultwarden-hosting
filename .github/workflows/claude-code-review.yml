@@ -6,6 +6,7 @@ on:
 
 jobs:
   review:
+    name: Claude review
     # umiyuri777 が所有するリポジトリ以外では動かさない。
     # フォークや Dependabot からの PR にはシークレットが渡らないため、それもスキップする。
     if: >-
